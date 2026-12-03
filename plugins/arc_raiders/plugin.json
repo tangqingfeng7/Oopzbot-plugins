@@ -1,0 +1,24 @@
+{
+  "id": "arc_raiders",
+  "name": "Arc Raiders 资料库",
+  "version": "0.2.0",
+  "description": "Arc Raiders 物品查询、活动日程与掉率卡片",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [
+    "aiohttp>=3.11",
+    "pillow>=10",
+    "playwright>=1.58"
+  ],
+  "tags": [
+    "游戏",
+    "查询",
+    "图片卡片"
+  ],
+  "commands": [
+    "/arc",
+    "/arcevent",
+    "@bot arc"
+  ],
+  "has_admin_ui": false
+}

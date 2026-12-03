@@ -1,0 +1,23 @@
+{
+  "id": "delta_force",
+  "name": "三角洲行动",
+  "version": "0.1.0",
+  "description": "三角洲行动账号绑定、战绩卡片、每日密码与特勤处监控推送",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [
+    "aiohttp>=3.11",
+    "aiosqlite>=0.20",
+    "playwright>=1.58"
+  ],
+  "tags": [
+    "游戏",
+    "推送",
+    "图片卡片"
+  ],
+  "commands": [
+    "/df",
+    "@bot 三角洲"
+  ],
+  "has_admin_ui": false
+}

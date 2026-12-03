@@ -1,0 +1,22 @@
+{
+  "id": "steam_price",
+  "name": "Steam 比价与史低监控",
+  "version": "2.1.0",
+  "description": "Steam 游戏历史低价查询与订阅降价自动提醒 (ITAD)",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [
+    "aiohttp>=3.11",
+    "aiosqlite>=0.20"
+  ],
+  "tags": [
+    "游戏",
+    "Steam",
+    "推送"
+  ],
+  "commands": [
+    "/steam",
+    "@bot 查价"
+  ],
+  "has_admin_ui": false
+}

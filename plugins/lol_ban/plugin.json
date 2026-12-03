@@ -1,0 +1,21 @@
+{
+  "id": "lol_ban",
+  "name": "LOL 封号查询",
+  "version": "1.0.0",
+  "description": "按 QQ 号查询英雄联盟封号记录",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [
+    "aiohttp>=3.11"
+  ],
+  "tags": [
+    "游戏",
+    "LOL",
+    "查询"
+  ],
+  "commands": [
+    "/lol",
+    "@bot 查封号"
+  ],
+  "has_admin_ui": false
+}

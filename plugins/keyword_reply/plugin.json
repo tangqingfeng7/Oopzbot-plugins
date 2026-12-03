@@ -1,0 +1,20 @@
+{
+  "id": "keyword_reply",
+  "name": "关键词回复",
+  "version": "1.0.0",
+  "description": "普通聊天消息的关键词自动回复（含管理后台配置页）",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "ui_api_version": 1,
+  "python_dependencies": [
+    "fastapi>=0.110"
+  ],
+  "tags": [
+    "社群",
+    "自动化",
+    "后台页面"
+  ],
+  "commands": [],
+  "has_admin_ui": true,
+  "admin_ui_entry": "assets/admin/index.mjs"
+}
