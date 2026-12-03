@@ -1,6 +1,6 @@
-# Oopzbot 官方云端插件仓库
+# Oopzbot 云端插件仓库
 
-这里是 [Oopzbot](https://github.com/tangqingfeng7/Oopzbot) 的官方插件仓库。所有业务插件按需通过 Oopzbot 管理后台「插件 → 插件市场」或频道命令 `/installplugin <插件名>` 下载到运行期的 `data/plugins/` 目录，不再打包在主仓库源码中。
+这里是 [Oopzbot](https://github.com/tangqingfeng7/Oopzbot) 的插件仓库。所有业务插件按需通过 Oopzbot 管理后台「插件 → 插件市场」或频道命令 `/installplugin <插件名>` 下载到运行期的 `data/plugins/` 目录，不再打包在主仓库源码中。
 
 ## 仓库源地址
 
