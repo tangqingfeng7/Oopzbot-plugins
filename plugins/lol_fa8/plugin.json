@@ -1,0 +1,22 @@
+{
+  "id": "lol_fa8",
+  "name": "LOL FA8 战绩",
+  "version": "1.1.0",
+  "description": "英雄联盟召唤师战绩查询与横版战绩卡片渲染",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [
+    "aiohttp>=3.11",
+    "playwright>=1.58"
+  ],
+  "tags": [
+    "游戏",
+    "LOL",
+    "图片卡片"
+  ],
+  "commands": [
+    "/zj",
+    "@bot 查战绩"
+  ],
+  "has_admin_ui": false
+}

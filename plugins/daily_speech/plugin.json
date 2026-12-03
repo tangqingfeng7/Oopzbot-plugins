@@ -1,0 +1,19 @@
+{
+  "id": "daily_speech",
+  "name": "每日一句",
+  "version": "1.0.0",
+  "description": "每日一句名言与随机语录",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "python_dependencies": [],
+  "tags": [
+    "娱乐",
+    "工具"
+  ],
+  "commands": [
+    "/daily",
+    "/quote",
+    "@bot 每日一句"
+  ],
+  "has_admin_ui": false
+}

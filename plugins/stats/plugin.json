@@ -1,0 +1,26 @@
+{
+  "id": "stats",
+  "name": "活跃与点歌统计",
+  "version": "1.0.0",
+  "description": "频道消息活跃趋势、用户排行榜、点歌排行与最近播放（含后台图表页）",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "ui_api_version": 1,
+  "python_dependencies": [
+    "fastapi>=0.110",
+    "aiosqlite>=0.20"
+  ],
+  "tags": [
+    "社群",
+    "统计",
+    "后台页面"
+  ],
+  "commands": [
+    "/ranking",
+    "/chatstats",
+    "/topsongs",
+    "/recentsongs"
+  ],
+  "has_admin_ui": true,
+  "admin_ui_entry": "assets/admin/index.mjs"
+}

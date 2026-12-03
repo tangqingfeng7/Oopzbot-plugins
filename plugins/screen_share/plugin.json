@@ -1,0 +1,24 @@
+{
+  "id": "screen_share",
+  "name": "网页屏幕共享",
+  "version": "1.0.0",
+  "description": "通过临时网页链接发起、观看和管理声网屏幕共享（含管理后台监控页）",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "ui_api_version": 1,
+  "python_dependencies": [
+    "fastapi>=0.110",
+    "oopz-sdk>=0.17"
+  ],
+  "tags": [
+    "语音",
+    "推流",
+    "后台页面"
+  ],
+  "commands": [
+    "@bot 屏幕共享",
+    "@bot 停止屏幕共享"
+  ],
+  "has_admin_ui": true,
+  "admin_ui_entry": "assets/admin/index.mjs"
+}

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+dist/
+node_modules/
+admin-ui/node_modules/
+plugins/*/client/node_modules/
+plugins/*/assets/app.js
+plugins/*/assets/admin/index.mjs
+.DS_Store
+Thumbs.db

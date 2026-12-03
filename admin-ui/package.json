@@ -1,0 +1,15 @@
+{
+  "name": "oopzbot-plugins-admin-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.10",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}

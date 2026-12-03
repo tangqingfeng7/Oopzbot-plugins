@@ -1,0 +1,25 @@
+{
+  "id": "scheduler",
+  "name": "定时消息与提醒",
+  "version": "1.0.0",
+  "description": "管理员定时广播消息与成员倒计时提醒（含管理后台管理页）",
+  "author": "Oopzbot",
+  "min_bot_version": "1.0.0",
+  "ui_api_version": 1,
+  "python_dependencies": [
+    "fastapi>=0.110",
+    "aiosqlite>=0.20"
+  ],
+  "tags": [
+    "社群",
+    "定时任务",
+    "后台页面"
+  ],
+  "commands": [
+    "/remind",
+    "/schedule",
+    "@bot 提醒"
+  ],
+  "has_admin_ui": true,
+  "admin_ui_entry": "assets/admin/index.mjs"
+}

@@ -1,0 +1,106 @@
+name: Build and Release Plugins
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "admin-ui/**"
+      - "scripts/**"
+      - "tests/**"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release 标签名（留空默认按时间戳生成并更新 latest）"
+        required: false
+        default: ""
+      bot_ref:
+        description: "Oopzbot 主仓库分支或标签（留空优先 main，未合并 SDK 时自动回退 dev）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugins repo
+        uses: actions/checkout@v4
+        with:
+          path: plugins-repo
+
+      - name: Checkout Oopzbot core (for SDK schema export & tests)
+        uses: actions/checkout@v4
+        with:
+          repository: tangqingfeng7/Oopzbot
+          ref: ${{ github.event.inputs.bot_ref || 'main' }}
+          path: bot-core
+
+      - name: Fallback to dev branch if main lacks cloud plugin SDK
+        working-directory: bot-core
+        run: |
+          if [ ! -f src/infrastructure/runtime/plugin_runtime/sdk.py ] && [ -z "${{ github.event.inputs.bot_ref }}" ]; then
+            echo "main 分支尚未合并云端插件 SDK，自动切到 dev 分支用于导出配置与测试"
+            git fetch --depth=1 origin dev
+            git checkout FETCH_HEAD
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r bot-core/requirements.txt
+
+      - name: Build plugin Admin UI modules
+        working-directory: plugins-repo/admin-ui
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+
+      - name: Build plugin standalone clients
+        working-directory: plugins-repo
+        run: |
+          for client_dir in plugins/*/client; do
+            [ -f "$client_dir/package.json" ] || continue
+            (cd "$client_dir" && npm ci && npm run typecheck && npm run build)
+          done
+
+      - name: Run plugin unit tests
+        working-directory: plugins-repo
+        env:
+          OOPZBOT_SRC: ${{ github.workspace }}/bot-core/src
+          PYTHONPATH: ${{ github.workspace }}/bot-core/src:${{ github.workspace }}/plugins-repo
+        run: python -m unittest discover -s tests -p "test_*.py"
+
+      - name: Pack plugins and generate registry.json
+        working-directory: plugins-repo
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="registry-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          python scripts/build_registry.py --dist dist --base-url "$BASE_URL" --bot-repo ../bot-core
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Plugin Registry ${{ env.RELEASE_TAG }}"
+          make_latest: "true"
+          files: |
+            plugins-repo/dist/registry.json
+            plugins-repo/dist/*.zip
