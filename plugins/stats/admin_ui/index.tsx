@@ -61,6 +61,7 @@ export default function ActivityPage() {
     void load();
   }, [load]);
 
+  const hasDailyData = daily.some((x) => x.total > 0);
   const maxDaily = Math.max(1, ...daily.map((x) => x.total));
   const maxRank = Math.max(1, ...ranking.map((x) => x.total));
 
@@ -111,7 +112,7 @@ export default function ActivityPage() {
           </div>
           {loading ? (
             <div className="ed-skel" style={{ height: 220, borderRadius: 12 }} />
-          ) : pts.length === 0 ? (
+          ) : pts.length === 0 || !hasDailyData ? (
             <div className="ed-empty">暂无趋势数据</div>
           ) : (
             <svg viewBox={`0 0 ${svgW} ${svgH}`} style={{ width: "100%", height: 220, display: "block" }}>

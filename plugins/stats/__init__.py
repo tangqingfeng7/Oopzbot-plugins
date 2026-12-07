@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from domain.plugins.base import BotModule, PluginCommandCapabilities, PluginMetadata
 from domain.plugins.plugin_config import PluginConfigField, PluginConfigSpec, parse_bool
+from infrastructure.config.logger import get_logger
 from infrastructure.oopz.name_resolver import get_resolver
 from infrastructure.runtime.plugin_runtime.sdk import PluginCommandMixin
 from infrastructure.storage.database import SongCache, cn_today
@@ -13,6 +14,8 @@ from interfaces.web.plugin_routes import AdminNavItem
 
 from . import admin
 from .store import MessageStatsDB, init_stats_tables
+
+logger = get_logger("Stats")
 
 # 「播放排行」「播放历史」会先被音乐的「播放<歌名>」接走，因此不作为 mention 别名。
 _COMMANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -30,6 +33,10 @@ async def _ranking_text(channel: str, area: str) -> str:
     if not ranking:
         return "暂无活跃数据"
     resolver = get_resolver()
+    try:
+        await resolver.ensure_users([r["user_id"] for r in ranking])
+    except Exception:
+        logger.warning("频道活跃排行补全用户昵称失败", exc_info=True)
     lines = ["【近 7 天活跃排行】"]
     for i, r in enumerate(ranking):
         lines.append(f" {i + 1}. {resolver.user(r['user_id'])}  —  {r['total']} 条消息")

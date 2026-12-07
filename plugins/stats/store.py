@@ -126,16 +126,30 @@ class _MessageStatsBatcher:
 _msg_stats_batcher = _MessageStatsBatcher()
 
 
+def _date_range(days: int) -> list[str]:
+    """返回含今天在内共 ``days`` 个自然日的连续日期列表（北京时间）。"""
+    span = max(1, int(days))
+    today = datetime.now(CN_TZ).date()
+    start = today - timedelta(days=span - 1)
+    return [(start + timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(span)]
+
+
+def _date_window(days: int) -> tuple[str, str]:
+    """返回含今天在内共 ``days`` 个自然日的 [起始日, 今日] 闭区间。"""
+    dates = _date_range(days)
+    return dates[0], dates[-1]
+
+
 async def _query_message_stats(
     aggregate: str,
     date_clause: str,
-    date: str,
+    date_params: tuple[str, ...],
     area_id: str | None,
 ) -> int:
     sql = f"SELECT {aggregate} FROM message_stats WHERE {date_clause}"
     if area_id:
-        return await query_int(sql + " AND area_id=?", (date, area_id))
-    return await query_int(sql, (date,))
+        return await query_int(sql + " AND area_id=?", (*date_params, area_id))
+    return await query_int(sql, date_params)
 
 
 class MessageStatsDB:
@@ -157,93 +171,101 @@ class MessageStatsDB:
     async def get_channel_daily(
         channel_id: str, area_id: str, days: int = 14
     ) -> list[dict]:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+        start, end = _date_window(days)
         async with db_connection() as conn:
             rows = await fetchall(
                 conn,
                 """SELECT date, SUM(message_count) AS total
                    FROM message_stats
-                   WHERE channel_id=? AND area_id=? AND date >= ?
+                   WHERE channel_id=? AND area_id=? AND date >= ? AND date <= ?
                    GROUP BY date ORDER BY date""",
-                (channel_id, area_id, cutoff),
+                (channel_id, area_id, start, end),
             )
         return [dict(row) for row in rows]
 
     @staticmethod
     async def get_area_daily(area_id: str, days: int = 14) -> list[dict]:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+        start, end = _date_window(days)
         async with db_connection() as conn:
             rows = await fetchall(
                 conn,
                 """SELECT date, SUM(message_count) AS total
                    FROM message_stats
-                   WHERE area_id=? AND date >= ?
+                   WHERE area_id=? AND date >= ? AND date <= ?
                    GROUP BY date ORDER BY date""",
-                (area_id, cutoff),
+                (area_id, start, end),
             )
         return [dict(row) for row in rows]
 
     @staticmethod
     async def get_all_daily(days: int = 14) -> list[dict]:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+        dates = _date_range(days)
+        start, end = dates[0], dates[-1]
         async with db_connection() as conn:
             rows = await fetchall(
                 conn,
                 """SELECT date, SUM(message_count) AS total
                    FROM message_stats
-                   WHERE date >= ?
+                   WHERE date >= ? AND date <= ?
                    GROUP BY date ORDER BY date""",
-                (cutoff,),
+                (start, end),
             )
-        return [dict(row) for row in rows]
+        totals = {str(row["date"]): int(row["total"]) for row in rows}
+        return [{"date": day, "total": totals.get(day, 0)} for day in dates]
 
     @staticmethod
     async def get_user_ranking(
         area_id: str, days: int = 7, limit: int = 10
     ) -> list[dict]:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+        start, end = _date_window(days)
         async with db_connection() as conn:
             if area_id:
                 rows = await fetchall(
                     conn,
                     """SELECT user_id, SUM(message_count) AS total
                        FROM message_stats
-                       WHERE area_id=? AND date >= ?
+                       WHERE area_id=? AND date >= ? AND date <= ?
                        GROUP BY user_id ORDER BY total DESC LIMIT ?""",
-                    (area_id, cutoff, limit),
+                    (area_id, start, end, limit),
                 )
             else:
                 rows = await fetchall(
                     conn,
                     """SELECT user_id, SUM(message_count) AS total
                        FROM message_stats
-                       WHERE date >= ?
+                       WHERE date >= ? AND date <= ?
                        GROUP BY user_id ORDER BY total DESC LIMIT ?""",
-                    (cutoff, limit),
+                    (start, end, limit),
                 )
         return [dict(row) for row in rows]
 
     @staticmethod
     async def get_user_total(area_id: str, user_id: str, days: int = 7) -> int:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=days)).strftime("%Y-%m-%d")
+        start, end = _date_window(days)
         return await query_int(
             "SELECT COALESCE(SUM(message_count), 0) FROM message_stats "
-            "WHERE area_id=? AND user_id=? AND date >= ?",
-            (area_id, user_id, cutoff),
+            "WHERE area_id=? AND user_id=? AND date >= ? AND date <= ?",
+            (area_id, user_id, start, end),
         )
 
     @staticmethod
     async def get_today_total(area_id: str | None = None) -> int:
-        return await _query_message_stats("COALESCE(SUM(message_count), 0)", "date=?", cn_today(), area_id)
+        return await _query_message_stats(
+            "COALESCE(SUM(message_count), 0)", "date=?", (cn_today(),), area_id
+        )
 
     @staticmethod
     async def get_active_users_today(area_id: str | None = None) -> int:
-        return await _query_message_stats("COUNT(DISTINCT user_id)", "date=?", cn_today(), area_id)
+        return await _query_message_stats(
+            "COUNT(DISTINCT user_id)", "date=?", (cn_today(),), area_id
+        )
 
     @staticmethod
     async def get_week_total(area_id: str | None = None) -> int:
-        cutoff = (datetime.now(CN_TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
-        return await _query_message_stats("COALESCE(SUM(message_count), 0)", "date >= ?", cutoff, area_id)
+        start, end = _date_window(7)
+        return await _query_message_stats(
+            "COALESCE(SUM(message_count), 0)", "date >= ? AND date <= ?", (start, end), area_id
+        )
 
 
 __all__ = ["MessageStatsDB", "init_stats_tables"]
