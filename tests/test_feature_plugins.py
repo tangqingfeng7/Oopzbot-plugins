@@ -93,6 +93,7 @@ class StatsPluginTest(unittest.IsolatedAsyncioTestCase):
     async def test_ranking_uses_current_area(self) -> None:
         ranking = AsyncMock(return_value=[{"user_id": "u1", "total": 5}])
         resolver = Mock()
+        resolver.ensure_users = AsyncMock()
         resolver.user.return_value = "张三"
         host = _host()
         with (
@@ -102,6 +103,7 @@ class StatsPluginTest(unittest.IsolatedAsyncioTestCase):
             await StatsPlugin().handle_mention("活跃排行", "c", "area-1", "u", host)
 
         ranking.assert_awaited_once_with("area-1", 7, 10)
+        resolver.ensure_users.assert_awaited_once_with(["u1"])
         self.assertIn("1. 张三  —  5 条消息", _last_text(host))
 
 
@@ -168,6 +170,58 @@ class KeywordReplyPluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(match_reply(replies, "大家好呀"), "包含")
         self.assertEqual(match_reply({"Ping": "pong"}, "PING"), "pong")
         self.assertIsNone(match_reply(replies, "再见"))
+
+    def test_substring_match_prefers_longer_keyword_regardless_of_key_order(self) -> None:
+        asc = {"1": "一位编号", "11": "两位编号", "天气": "晴"}
+        desc = {"11": "两位编号", "1": "一位编号", "天气": "晴"}
+        self.assertEqual(match_reply(asc, "编号11"), "两位编号")
+        self.assertEqual(match_reply(desc, "编号11"), "两位编号")
+        self.assertEqual(match_reply({"b": "B", "a": "A"}, "ab"), "A")
+
+    async def test_config_load_tolerates_legacy_duplicates_while_save_validation_rejects_them(self) -> None:
+        from domain.plugins.plugin_config import PluginConfigValidationError
+        from plugins.keyword_reply import DEFAULT_REPLIES
+
+        plugin = KeywordReplyPlugin()
+        spec = plugin.config_spec
+
+        omitted = spec.apply(_config("keyword_reply", {}))
+        self.assertEqual(omitted["keyword_replies"], DEFAULT_REPLIES)
+
+        cleared = spec.apply(_config("keyword_reply", {"keyword_replies": {}}))
+        self.assertEqual(cleared["keyword_replies"], {})
+
+        with self.assertRaises(PluginConfigValidationError):
+            spec.apply(_config("keyword_reply", {"keyword_replies": None}))
+
+        legacy = _config(
+            "keyword_reply",
+            {"keyword_replies": {"Ping": "第一条", "ping": "第二条", "天气": "晴"}},
+        )
+        with self.assertLogs("KeywordReply", level="WARNING") as captured:
+            loaded_cfg = spec.apply(legacy)
+        self.assertEqual(loaded_cfg["keyword_replies"], {"Ping": "第一条", "天气": "晴"})
+        self.assertTrue(any("重复" in line for line in captured.output))
+
+        host = _host()
+        await plugin.on_load(host, loaded_cfg)
+        self.addAsyncCleanup(plugin.on_unload)
+        self.assertTrue(await plugin.handle_message("ping", "c", "a", "u", host))
+        self.assertEqual(_last_text(host), "第一条")
+        self.assertTrue(await plugin.handle_message("今天天气不错", "c", "a", "u", host))
+        self.assertEqual(_last_text(host), "晴")
+
+        with self.assertRaises(PluginConfigValidationError):
+            plugin.validate_config_update(_config("keyword_reply", {"keyword_replies": None}))
+
+        with self.assertRaises(PluginConfigValidationError) as duplicate:
+            plugin.validate_config_update(legacy)
+        self.assertIn("重复", str(duplicate.exception))
+
+        self.assertEqual(
+            plugin.validate_config_update(_config("keyword_reply", {"keyword_replies": {}}))["keyword_replies"],
+            {},
+        )
 
     async def test_configured_replies_answer_plain_messages(self) -> None:
         plugin = KeywordReplyPlugin()
