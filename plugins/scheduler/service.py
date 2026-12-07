@@ -7,7 +7,7 @@ ReminderService         — 用户 @bot 提醒 创建的一次性延迟提醒
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from infrastructure.config.area_config import get_area_registry
@@ -25,6 +25,10 @@ _MAX_RELATIVE_MINUTES = 400 * 24 * 60
 _REMINDER_CLEANUP_SECONDS = 3600
 
 
+# 跨午夜补查时，如前一天任务发送遇短暂断网，允许在次日凌晨该分钟数内重试。
+_MIDNIGHT_RETRY_GRACE_MINUTES = 15
+
+
 # ---------------------------------------------------------------------------
 # ScheduledMessageService
 # ---------------------------------------------------------------------------
@@ -37,35 +41,76 @@ class ScheduledMessageService(IntervalWorker):
     def __init__(self, sender: Any, interval: int = 30) -> None:
         super().__init__(interval=max(10, interval))
         self._sender = sender
+        self._last_tick_date: date | None = None
 
     def start(self) -> None:
         if self._start_task():
             self._logger.info("ScheduledMessageService 已启动 (间隔 %ds)", self._interval)
 
-    async def _tick(self) -> None:
-        now = datetime.now(CN_TZ)
-        today = now.strftime("%Y-%m-%d")
-        tasks = await ScheduledMessageDB.get_due_tasks(now.hour, now.minute, now.weekday(), today)
+    async def _dispatch_window(
+        self,
+        hour: int,
+        minute: int,
+        weekday: int,
+        fire_date: str,
+    ) -> bool:
+        """发送指定日期窗口内的到期任务，返回是否全部发送成功（无发送异常）。"""
+        tasks = await ScheduledMessageDB.get_due_tasks(hour, minute, weekday, fire_date)
+        all_ok = True
         for task in tasks:
             if self.stopping:
-                return
-            channel = task["channel_id"].strip()
-            area = task["area_id"].strip()
+                return False
+            # 实际发送前按 ID 复核最新记录，避免前一条发送阻塞期间被停用/删除/改期的任务误发。
+            latest = await ScheduledMessageDB.get_by_id(task["id"])
+            if not ScheduledMessageDB.is_task_due(latest, hour, minute, weekday, fire_date):
+                continue
+            assert latest is not None
+            channel = latest["channel_id"].strip()
+            area = latest["area_id"].strip()
             if not channel or not area:
-                self._logger.warning("定时消息缺少频道或域，已跳过: id=%s", task["id"])
+                self._logger.warning("定时消息缺少频道或域，已跳过: id=%s", latest["id"])
                 continue
             if not get_area_registry().is_plugin_enabled(area, "scheduler"):
                 continue
             try:
                 await self._sender.send_message(
-                    task["message_text"],
+                    latest["message_text"],
                     channel=channel,
                     area=area,
                 )
-                self._logger.info("定时消息已发送: [%s] %s", task["name"], task["message_text"][:40])
-                await ScheduledMessageDB.mark_fired(task["id"], today)
+                self._logger.info("定时消息已发送: [%s] %s", latest["name"], latest["message_text"][:40])
+                await ScheduledMessageDB.mark_fired(latest["id"], fire_date)
             except Exception:
-                self._logger.exception("定时消息发送失败: id=%s", task["id"])
+                all_ok = False
+                self._logger.exception("定时消息发送失败: id=%s", latest["id"])
+        return all_ok
+
+    async def _tick(self) -> None:
+        now = datetime.now(CN_TZ)
+        today_date = now.date()
+        keep_prev_day_for_retry = False
+
+        if self._last_tick_date is not None and today_date > self._last_tick_date:
+            prev_day = today_date - timedelta(days=1)
+            prev_ok = await self._dispatch_window(
+                23,
+                59,
+                prev_day.weekday(),
+                prev_day.strftime("%Y-%m-%d"),
+            )
+            if self.stopping:
+                return
+            if not prev_ok and (now.hour == 0 and now.minute < _MIDNIGHT_RETRY_GRACE_MINUTES):
+                keep_prev_day_for_retry = True
+
+        await self._dispatch_window(
+            now.hour,
+            now.minute,
+            now.weekday(),
+            today_date.strftime("%Y-%m-%d"),
+        )
+        if not self.stopping and not keep_prev_day_for_retry:
+            self._last_tick_date = today_date
 
 
 # ---------------------------------------------------------------------------
@@ -93,20 +138,23 @@ class ReminderService(IntervalWorker):
         for r in pending:
             if self.stopping:
                 return
-            if not get_area_registry().is_plugin_enabled(r["area_id"], "scheduler"):
+            latest = await ReminderDB.get_by_id(r["id"])
+            if not latest or latest["fired"] or str(latest["fire_at"]) > cn_now():
+                continue
+            if not get_area_registry().is_plugin_enabled(latest["area_id"], "scheduler"):
                 continue
             try:
-                uid = r["user_id"]
+                uid = latest["user_id"]
                 await self._sender.send_message(
-                    f"{build_mention(uid)} 你设置的提醒到啦：\n{r['message_text']}",
-                    channel=r["channel_id"],
-                    area=r["area_id"],
+                    f"{build_mention(uid)} 你设置的提醒到啦：\n{latest['message_text']}",
+                    channel=latest["channel_id"],
+                    area=latest["area_id"],
                     mentionList=[{"person": uid, "isBot": False, "botType": "", "offset": -1}],
                 )
-                self._logger.info("提醒已发送: user=%s, text=%s", uid, r["message_text"][:40])
-                await ReminderDB.mark_fired(r["id"])
+                self._logger.info("提醒已发送: user=%s, text=%s", uid, latest["message_text"][:40])
+                await ReminderDB.mark_fired(latest["id"])
             except Exception:
-                self._logger.exception("提醒发送失败: id=%s", r["id"])
+                self._logger.exception("提醒发送失败: id=%s", latest["id"])
 
         self._cleanup_counter += 1
         if self._cleanup_counter * self._interval >= _REMINDER_CLEANUP_SECONDS:

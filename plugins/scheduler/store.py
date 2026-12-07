@@ -45,6 +45,7 @@ async def init_scheduler_tables() -> None:
                 message_text TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_fired_date TEXT NOT NULL DEFAULT '',
+                enabled_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -65,6 +66,14 @@ async def init_scheduler_tables() -> None:
                 ON reminders (fired, fire_at);
             """
         )
+        columns = {
+            row["name"]
+            for row in await fetchall(conn, "PRAGMA table_info(scheduled_messages)")
+        }
+        if "enabled_at" not in columns:
+            await conn.execute(
+                "ALTER TABLE scheduled_messages ADD COLUMN enabled_at TEXT NOT NULL DEFAULT ''"
+            )
 
 
 class ScheduledMessageDB:
@@ -88,9 +97,9 @@ class ScheduledMessageDB:
             cursor = await conn.execute(
                 """INSERT INTO scheduled_messages
                    (name, cron_hour, cron_minute, weekdays, channel_id, area_id,
-                    message_text, enabled, last_fired_date, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, '', ?, ?)""",
-                (name, cron_hour, cron_minute, weekdays, channel_id, area_id, message_text, now, now),
+                    message_text, enabled, last_fired_date, enabled_at, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, '', ?, ?, ?)""",
+                (name, cron_hour, cron_minute, weekdays, channel_id, area_id, message_text, now, now, now),
             )
             row_id = cursor.lastrowid
             await cursor.close()
@@ -105,7 +114,7 @@ class ScheduledMessageDB:
         async with db_connection() as conn:
             row = await fetchone(
                 conn,
-                "SELECT channel_id, area_id FROM scheduled_messages WHERE id=? AND (? IS NULL OR area_id=?)",
+                "SELECT channel_id, area_id, enabled FROM scheduled_messages WHERE id=? AND (? IS NULL OR area_id=?)",
                 (task_id, in_area, in_area),
             )
             if not row:
@@ -114,7 +123,13 @@ class ScheduledMessageDB:
                 updates[key] = _target_id(updates.get(key, row[key]))
             if "weekdays" in updates:
                 updates["weekdays"] = normalize_weekdays(updates["weekdays"])
-            updates["updated_at"] = cn_now()
+            now = cn_now()
+            if "enabled" in updates:
+                new_enabled = 1 if updates["enabled"] else 0
+                updates["enabled"] = new_enabled
+                if new_enabled and not row["enabled"]:
+                    updates["enabled_at"] = now
+            updates["updated_at"] = now
             set_clause = ", ".join(f"{k}=?" for k in updates)
             values = [*updates.values(), task_id, in_area, in_area]
             cursor = await conn.execute(
@@ -147,10 +162,17 @@ class ScheduledMessageDB:
             if not row:
                 return None
             new_value = 0 if row["enabled"] else 1
-            await conn.execute(
-                "UPDATE scheduled_messages SET enabled=?, updated_at=? WHERE id=?",
-                (new_value, cn_now(), task_id),
-            )
+            now = cn_now()
+            if new_value:
+                await conn.execute(
+                    "UPDATE scheduled_messages SET enabled=?, enabled_at=?, updated_at=? WHERE id=?",
+                    (new_value, now, now, task_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE scheduled_messages SET enabled=?, updated_at=? WHERE id=?",
+                    (new_value, now, task_id),
+                )
         return bool(new_value)
 
     @staticmethod
@@ -172,6 +194,33 @@ class ScheduledMessageDB:
         return dict(row) if row else None
 
     @staticmethod
+    def is_task_due(
+        task: dict | None,
+        hour: int,
+        minute: int,
+        weekday: int,
+        date_str: str,
+    ) -> bool:
+        """判断单条定时任务在指定日期与时刻是否仍处于可触发状态。"""
+        if not task or not task.get("enabled"):
+            return False
+        if str(task.get("last_fired_date") or "") >= date_str:
+            return False
+        try:
+            cron_hour = int(task["cron_hour"])
+            cron_minute = int(task["cron_minute"])
+            weekdays = normalize_weekdays(task["weekdays"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if cron_hour * 60 + cron_minute > hour * 60 + minute:
+            return False
+        if str(weekday) not in weekdays.split(","):
+            return False
+        effective_start = str(task.get("enabled_at") or "").strip() or str(task.get("created_at") or "").strip()
+        scheduled_at = f"{date_str} {cron_hour:02d}:{cron_minute:02d}:00"
+        return not (effective_start and effective_start > scheduled_at)
+
+    @staticmethod
     async def get_due_tasks(
         hour: int,
         minute: int,
@@ -185,18 +234,15 @@ class ScheduledMessageDB:
                 """SELECT * FROM scheduled_messages
                    WHERE enabled=1
                      AND (cron_hour * 60 + cron_minute) <= ?
-                     AND created_at <= printf('%s %02d:%02d:00', ?, cron_hour, cron_minute)
-                     AND last_fired_date != ?""",
+                     AND COALESCE(NULLIF(enabled_at, ''), created_at) <= printf('%s %02d:%02d:00', ?, cron_hour, cron_minute)
+                     AND last_fired_date < ?""",
                 (current_minutes, today_str, today_str),
             )
         due = []
         for row in rows:
-            try:
-                weekdays = normalize_weekdays(row["weekdays"])
-            except ValueError:
-                continue
-            if str(weekday) in weekdays.split(","):
-                due.append(dict(row))
+            item = dict(row)
+            if ScheduledMessageDB.is_task_due(item, hour, minute, weekday, today_str):
+                due.append(item)
         return due
 
     @staticmethod
@@ -204,8 +250,8 @@ class ScheduledMessageDB:
         async with db_connection() as conn:
             await conn.execute(
                 "UPDATE scheduled_messages SET last_fired_date=?, updated_at=? "
-                "WHERE id=?",
-                (date_str, cn_now(), task_id),
+                "WHERE id=? AND last_fired_date < ?",
+                (date_str, cn_now(), task_id, date_str),
             )
 
 
@@ -230,6 +276,14 @@ class ReminderDB:
             row_id = cursor.lastrowid
             await cursor.close()
         return required_database_id(row_id, operation="创建提醒")
+
+    @staticmethod
+    async def get_by_id(reminder_id: int) -> dict | None:
+        async with db_connection() as conn:
+            row = await fetchone(
+                conn, "SELECT * FROM reminders WHERE id=?", (reminder_id,)
+            )
+        return dict(row) if row else None
 
     @staticmethod
     async def get_pending(now_str: str) -> list[dict]:
