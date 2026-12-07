@@ -197,6 +197,139 @@ class ScheduledMessageFlowTest(AsyncPluginDatabaseTestCase):
         assert task is not None
         self.assertEqual(task["last_fired_date"], database.cn_today())
 
+    async def test_rechecks_latest_task_and_reminder_before_sending(self) -> None:
+        from datetime import datetime
+
+        from plugins.scheduler.service import ReminderService, ScheduledMessageService
+
+        fixed_now = datetime(2026, 3, 10, 9, 0, 0, tzinfo=database.CN_TZ)
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-09 20:00:00"):
+            t1 = await ScheduledMessageDB.create("第一条", 8, 0, "c1", "A", "msg-1")
+            t2 = await ScheduledMessageDB.create("被停用", 8, 0, "c1", "A", "msg-disabled")
+            t3 = await ScheduledMessageDB.create("被删除", 8, 0, "c1", "A", "msg-deleted")
+            t4 = await ScheduledMessageDB.create("改到晚上", 8, 0, "c1", "A", "msg-rescheduled")
+            t5 = await ScheduledMessageDB.create("改内容", 8, 0, "c1", "A", "old-content")
+
+        sent: list[tuple[str, str]] = []
+
+        async def _send_scheduled(text: str, *, channel: str, area: str) -> None:
+            sent.append((channel, text))
+            if text == "msg-1":
+                await ScheduledMessageDB.toggle(t2)
+                await ScheduledMessageDB.delete(t3)
+                await ScheduledMessageDB.update(t4, cron_hour=21, cron_minute=0)
+                await ScheduledMessageDB.update(t5, channel_id="c2", message_text="new-content")
+
+        sender = mock.Mock(send_message=mock.AsyncMock(side_effect=_send_scheduled))
+        service = ScheduledMessageService(sender)
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now
+
+        with mock.patch("plugins.scheduler.service.datetime", _FixedDatetime):
+            await service._tick()
+
+        self.assertEqual(sent, [("c1", "msg-1"), ("c2", "new-content")])
+        task4 = await ScheduledMessageDB.get_by_id(t4)
+        assert task4 is not None
+        self.assertEqual(task4["last_fired_date"], "")
+        task1 = await ScheduledMessageDB.get_by_id(t1)
+        assert task1 is not None
+        self.assertEqual(task1["last_fired_date"], "2026-03-10")
+
+        # 个人提醒在前一条发送等待时被删除，不应再发出
+        r1 = await ReminderDB.create("u1", "c1", "A", "提醒1", "2026-03-10 08:50:00")
+        r2 = await ReminderDB.create("u2", "c1", "A", "提醒2", "2026-03-10 08:51:00")
+        sent_reminders: list[str] = []
+
+        async def _send_reminder(text: str, **kwargs) -> None:
+            sent_reminders.append(text)
+            if "提醒1" in text:
+                await ReminderDB.delete_user_reminder(r2, "u2")
+
+        rem_sender = mock.Mock(send_message=mock.AsyncMock(side_effect=_send_reminder))
+        with mock.patch("plugins.scheduler.service.cn_now", return_value="2026-03-10 09:00:00"):
+            await ReminderService(rem_sender)._tick()
+
+        self.assertEqual(len(sent_reminders), 1)
+        self.assertIn("提醒1", sent_reminders[0])
+        self.assertIsNotNone(await ReminderDB.get_by_id(r1))
+
+    async def test_midnight_rollover_catches_up_2359_without_blocking_next_day(self) -> None:
+        from datetime import datetime
+
+        from plugins.scheduler.service import ScheduledMessageService
+
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-10 10:00:00"):
+            task_id = await ScheduledMessageDB.create("晚安", 23, 59, "c1", "A", "晚安啦")
+
+        current_time = [datetime(2026, 3, 10, 23, 58, 30, tzinfo=database.CN_TZ)]
+
+        class _ClockDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current_time[0]
+
+        fail_once = [True]
+        sent_dates: list[str] = []
+
+        async def _send(text: str, **kwargs) -> None:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise ConnectionError("brief outage")
+            sent_dates.append(current_time[0].strftime("%Y-%m-%d %H:%M:%S"))
+
+        sender = mock.Mock(send_message=mock.AsyncMock(side_effect=_send))
+        service = ScheduledMessageService(sender, interval=120)
+
+        with mock.patch("plugins.scheduler.service.datetime", _ClockDatetime):
+            # 23:58:30 尚未到期
+            await service._tick()
+            self.assertEqual(sent_dates, [])
+
+            # 跨午夜到 00:00:30 遇到短暂断网 -> 失败后保留重试机会
+            current_time[0] = datetime(2026, 3, 11, 0, 0, 30, tzinfo=database.CN_TZ)
+            await service._tick()
+            self.assertEqual(sent_dates, [])
+
+            # 00:02:30 网络恢复 -> 补发 3/10 的 23:59 任务，并记为 2026-03-10
+            current_time[0] = datetime(2026, 3, 11, 0, 2, 30, tzinfo=database.CN_TZ)
+            await service._tick()
+            self.assertEqual(sent_dates, ["2026-03-11 00:02:30"])
+            task = await ScheduledMessageDB.get_by_id(task_id)
+            assert task is not None
+            self.assertEqual(task["last_fired_date"], "2026-03-10")
+
+            # 当天 23:59 照常再次触发，不受昨天补发影响
+            current_time[0] = datetime(2026, 3, 11, 23, 59, 10, tzinfo=database.CN_TZ)
+            await service._tick()
+            self.assertEqual(len(sent_dates), 2)
+            task_next = await ScheduledMessageDB.get_by_id(task_id)
+            assert task_next is not None
+            self.assertEqual(task_next["last_fired_date"], "2026-03-11")
+
+    async def test_reenabling_morning_task_in_afternoon_does_not_backfill_today(self) -> None:
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-09 07:00:00"):
+            task_id = await ScheduledMessageDB.create("早报", 8, 0, "c1", "A", "早上好")
+            self.assertIs(await ScheduledMessageDB.toggle(task_id), False)
+
+        # 次日下午 15:00 重新启用，不应在当天下午立刻补发早报
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-10 15:00:00"):
+            self.assertIs(await ScheduledMessageDB.toggle(task_id), True)
+        self.assertEqual(await ScheduledMessageDB.get_due_tasks(15, 5, 1, "2026-03-10"), [])
+        # 再下一个早上 08:00 正常触发
+        due_next = await ScheduledMessageDB.get_due_tasks(8, 0, 2, "2026-03-11")
+        self.assertEqual([t["id"] for t in due_next], [task_id])
+
+        # 通过 update(enabled=1) 重新启用同样遵守启用时间下限
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-11 07:00:00"):
+            self.assertTrue(await ScheduledMessageDB.update(task_id, enabled=0))
+        with mock.patch("plugins.scheduler.store.cn_now", return_value="2026-03-11 16:00:00"):
+            self.assertTrue(await ScheduledMessageDB.update(task_id, enabled=1))
+        self.assertEqual(await ScheduledMessageDB.get_due_tasks(16, 5, 2, "2026-03-11"), [])
+
 
 class PushDeliveryTest(AsyncPluginDatabaseTestCase):
     async def test_steam_retries_only_failed_subscriptions(self) -> None:
@@ -224,7 +357,7 @@ class PushDeliveryTest(AsyncPluginDatabaseTestCase):
         monitor._handler = handler
         delivered = []
 
-        async def send(_text, *, channel, area):
+        async def send(_text, *, channel, area, **_kwargs):
             if area == "B" and offline:
                 raise ConnectionError("频道暂不可用")
             delivered.append((area, channel))
@@ -258,6 +391,186 @@ class PushDeliveryTest(AsyncPluginDatabaseTestCase):
             {"game": {"price": 0.0}},
         )
         self.assertEqual((await store.get_all_personal_watches())[0]["lowest_price"], 0.0)
+
+    async def test_steam_realerts_after_price_recovery_mentions_user_and_uses_live_min_discount(
+        self,
+    ) -> None:
+        from infrastructure.config.constants import build_mention
+        from plugins.steam_price.monitor import SteamPriceMonitor
+        from plugins.steam_price.store import SteamPriceStore
+
+        store = SteamPriceStore()
+        await store.setup()
+        await store.add_personal_watch("user-42", "game", 100, "返场测试", 20.0, 4.0, "personal", "A")
+        # 模拟旧配置 min_discount=50 时开启的频道订阅。
+        await store.subscribe_channel("offers", "A", min_discount=50)
+
+        handler = mock.Mock()
+        sent_calls: list[tuple[str, str, str, dict]] = []
+
+        async def record_send(text, *, channel, area, **kwargs):
+            sent_calls.append((text, channel, area, kwargs))
+
+        handler.sender.send_message = mock.AsyncMock(side_effect=record_send)
+        api = mock.AsyncMock()
+        api.itad_history_low.return_value = {"game": {"price": 4.0, "currency": "CNY", "cut": 80}}
+
+        # 第一场 4 元（-80%）促销：个人与频道各发一次，同场复轮不重复发。
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 4.0, "current_cut": 80, "current_currency": "CNY"}
+        }
+        monitor = SteamPriceMonitor({"min_discount_for_push": 50}, api, store)
+        monitor._handler = handler
+        await monitor._tick()
+        await monitor._tick()
+        self.assertEqual([(c, a) for _, c, a, _ in sent_calls], [("personal", "A"), ("offers", "A")])
+        personal_text, _, _, personal_kwargs = sent_calls[0]
+        self.assertIn(build_mention("user-42"), personal_text)
+        self.assertEqual(personal_kwargs["mentionList"][0]["person"], "user-42")
+        self.assertIn("CNY 4.00", personal_text)
+
+        # 恢复原价 20 元（0%）：退出触发区间并清除去重记录。
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 20.0, "current_cut": 0, "current_currency": "CNY"}
+        }
+        await monitor._tick()
+        self.assertEqual(len(sent_calls), 2)
+
+        # 下一场同价 4 元返场：个人与频道均应再次通知。
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 4.0, "current_cut": 80, "current_currency": "CNY"}
+        }
+        await monitor._tick()
+        self.assertEqual(len(sent_calls), 4)
+
+        # 响应缺少该游戏（例如接口失败）时保留去重状态，恢复同价时不重复发。
+        api.itad_price_overview.return_value = {}
+        await monitor._tick()
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 4.0, "current_cut": 80, "current_currency": "CNY"}
+        }
+        await monitor._tick()
+        self.assertEqual(len(sent_calls), 4)
+
+        # 成功返回但明确无当前报价（current: null）时清除去重，再次出现同价报价应重新通知。
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": None, "current_cut": 0, "current_currency": ""}
+        }
+        await monitor._tick()
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 4.0, "current_cut": 80, "current_currency": "CNY"}
+        }
+        await monitor._tick()
+        self.assertEqual(len(sent_calls), 6)
+
+        # 再恢复原价后，把全局最低折扣从 50 调低到 30，旧订阅也应收到 40% 特惠推送。
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 20.0, "current_cut": 0, "current_currency": "CNY"}
+        }
+        await monitor._tick()
+        api.itad_price_overview.return_value = {
+            "game": {"current_price": 12.0, "current_cut": 40, "current_currency": "CNY"}
+        }
+        reloaded_monitor = SteamPriceMonitor({"min_discount_for_push": 30}, api, store)
+        reloaded_monitor._handler = handler
+        await reloaded_monitor._tick()
+        self.assertEqual(sent_calls[-1][1:3], ("offers", "A"))
+        self.assertIn("-40%", sent_calls[-1][0])
+
+    async def test_steam_skips_alerts_unsubscribed_while_fetching_prices(self) -> None:
+        from plugins.steam_price.monitor import SteamPriceMonitor
+        from plugins.steam_price.store import SteamPriceStore
+
+        store = SteamPriceStore()
+        await store.setup()
+        watch_id = await store.add_personal_watch("user-1", "game", 100, "退订测试", 20.0, 4.0, "personal", "A")
+        await store.subscribe_channel("offers", "A", min_discount=50)
+
+        handler = mock.Mock()
+        handler.sender.send_message = mock.AsyncMock()
+        api = mock.AsyncMock()
+
+        async def slow_overview(_ids):
+            await store.remove_personal_watch(watch_id, "user-1")
+            await store.unsubscribe_channel("offers", "A")
+            return {"game": {"current_price": 4.0, "current_cut": 80, "current_currency": "CNY"}}
+
+        api.itad_price_overview.side_effect = slow_overview
+        api.itad_history_low.return_value = {"game": {"price": 4.0, "currency": "CNY"}}
+
+        monitor = SteamPriceMonitor({"min_discount_for_push": 50}, api, store)
+        monitor._handler = handler
+        await monitor._tick()
+        handler.sender.send_message.assert_not_awaited()
+
+    async def test_steam_preserves_history_currency_without_current_and_supports_list_alias(
+        self,
+    ) -> None:
+        from plugins.steam_price import SteamPricePlugin, _format_game_detail
+        from plugins.steam_price.api import SteamPriceApiClient
+        from plugins.steam_price.store import SteamPriceStore
+
+        api = SteamPriceApiClient({"api_key": "k", "country": "CN"})
+        responses = {
+            "/games/overview/v2": {
+                "prices": [{
+                    "id": "gid-cn",
+                    "current": None,
+                    "lowest": {
+                        "price": {"amount": 52.0, "currency": "CNY"},
+                        "cut": 50,
+                        "shop": {"name": "Steam"},
+                        "timestamp": "2026-10-01T00:00:00Z",
+                    },
+                }],
+            },
+            "/games/historylow/v1": [{
+                "id": "gid-cn",
+                "low": {
+                    "price": {"amount": 48.0, "currency": "CNY"},
+                    "cut": 60,
+                    "shop": {"name": "Steam"},
+                    "timestamp": "2026-09-01T00:00:00Z",
+                },
+            }],
+        }
+
+        async def fake_post(url, **_kwargs):
+            for suffix, payload in responses.items():
+                if url.endswith(suffix):
+                    return payload
+            return {}
+
+        with (
+            mock.patch.object(api, "_resolve_game", mock.AsyncMock(return_value={
+                "itad_id": "gid-cn",
+                "title": "国区游戏",
+                "appid": 12345,
+            })),
+            mock.patch.object(api, "_post_json", side_effect=fake_post),
+        ):
+            detail = await api.search_and_price("国区游戏")
+
+        assert detail is not None
+        rendered = _format_game_detail(detail)
+        self.assertIn("史低: CNY 48.00", rendered)
+        self.assertIn("近期低价: CNY 52.00", rendered)
+        self.assertNotIn("USD 48.00", rendered)
+
+        store = SteamPriceStore()
+        await store.setup()
+        await store.add_personal_watch("u-list", "gid-cn", 12345, "国区游戏", 60.0, 48.0, "c", "A")
+        plugin = SteamPricePlugin()
+        plugin._config = {"enabled": True}
+        plugin._store = store
+        plugin._api = mock.Mock(configured=True)
+        handler = mock.Mock()
+        handler.sender.send_message = mock.AsyncMock()
+        await plugin.dispatch_command("list", "c", "A", "u-list", handler)
+        reply = handler.sender.send_message.await_args
+        assert reply is not None
+        self.assertIn("我的 Steam 关注列表", reply.args[0])
+        self.assertIn("国区游戏", reply.args[0])
 
     async def test_delta_existing_subscriptions_keep_snapshot_on_upgrade(self) -> None:
         from plugins.delta_force.store import DeltaForceStore
@@ -447,6 +760,77 @@ class MessageStatsTest(AsyncPluginDatabaseTestCase):
         await MessageStatsDB.increment(cn_today(), "channel-1", "area-1", "user-1")
         await MessageStatsDB.stop(timeout=1.0)
         self.assertEqual(await MessageStatsDB.get_today_total(), 1)
+
+    async def test_window_excludes_eighth_day_and_daily_series_fills_zero_days(self) -> None:
+        from datetime import datetime
+
+        from infrastructure.storage.database import CN_TZ
+
+        fixed_now = datetime(2026, 12, 7, 12, 0, tzinfo=CN_TZ)
+        # 11-30 为第 8 天，不应计入近 7 天；11-23 为第 15 天，不应计入近 14 天。
+        for _ in range(5):
+            await MessageStatsDB.increment("2026-11-30", "channel-1", "area-1", "user-old")
+        await MessageStatsDB.increment("2026-11-23", "channel-1", "area-1", "user-older")
+        await MessageStatsDB.increment("2026-11-27", "channel-1", "area-1", "user-mid")
+        await MessageStatsDB.increment("2026-12-01", "channel-1", "area-1", "user-a")
+        await MessageStatsDB.increment("2026-12-07", "channel-1", "area-1", "user-a")
+        await MessageStatsDB.increment("2026-12-07", "channel-1", "area-1", "user-b")
+        await MessageStatsDB.flush()
+
+        with mock.patch("plugins.stats.store.datetime") as mock_dt:
+            mock_dt.now.return_value = fixed_now
+
+            ranking = await MessageStatsDB.get_user_ranking("area-1", days=7, limit=10)
+            self.assertEqual(
+                [(r["user_id"], r["total"]) for r in ranking],
+                [("user-a", 2), ("user-b", 1)],
+            )
+            self.assertEqual(await MessageStatsDB.get_user_total("area-1", "user-old", days=7), 0)
+            self.assertEqual(await MessageStatsDB.get_week_total("area-1"), 3)
+
+            channel_daily = await MessageStatsDB.get_channel_daily("channel-1", "area-1", days=7)
+            self.assertEqual(
+                [(row["date"], row["total"]) for row in channel_daily],
+                [("2026-12-01", 1), ("2026-12-07", 2)],
+            )
+
+            all_daily = await MessageStatsDB.get_all_daily(days=14)
+            self.assertEqual(len(all_daily), 14)
+            self.assertEqual(all_daily[0]["date"], "2026-11-24")
+            self.assertEqual(all_daily[-1]["date"], "2026-12-07")
+            by_date = {row["date"]: row["total"] for row in all_daily}
+            self.assertEqual(by_date["2026-11-27"], 1)
+            self.assertEqual(by_date["2026-11-28"], 0)
+            self.assertEqual(by_date["2026-11-30"], 5)
+            self.assertEqual(by_date["2026-12-02"], 0)
+            self.assertEqual(by_date["2026-12-07"], 2)
+
+    async def test_channel_ranking_ensures_user_names_before_rendering(self) -> None:
+        from plugins.stats import _ranking_text
+
+        today = cn_today()
+        await MessageStatsDB.increment(today, "channel-1", "area-1", "uid-10001")
+        await MessageStatsDB.increment(today, "channel-1", "area-1", "uid-10001")
+        await MessageStatsDB.increment(today, "channel-1", "area-1", "uid-10002")
+        await MessageStatsDB.flush()
+
+        names: dict[str, str] = {}
+
+        async def fake_ensure_users(uids):
+            for uid in uids:
+                names[uid] = f"昵称-{uid[-1]}"
+            return dict(names)
+
+        resolver = mock.Mock()
+        resolver.ensure_users = mock.AsyncMock(side_effect=fake_ensure_users)
+        resolver.user = mock.Mock(side_effect=lambda uid: names.get(uid, uid[:6]))
+
+        with mock.patch("plugins.stats.get_resolver", return_value=resolver):
+            text = await _ranking_text("channel-1", "area-1")
+
+        resolver.ensure_users.assert_awaited_once_with(["uid-10001", "uid-10002"])
+        self.assertIn("昵称-1", text)
+        self.assertIn("昵称-2", text)
 
 
 class MessageStatsLifecycleTest(unittest.IsolatedAsyncioTestCase):
