@@ -453,6 +453,56 @@ class ScreenShareServiceTest(unittest.IsolatedAsyncioTestCase):
             await self.service.claim(links.presenter_url.split("#", 1)[1])
         self.assertEqual(expired.exception.code, "invalid_link")
 
+    async def test_claim_when_disabled_or_invalid_config_preserves_pending_link(self) -> None:
+        links = await self._create()
+        presenter_token = links.presenter_url.split("#", 1)[1]
+
+        with (
+            patch("plugins.screen_share.service._config", return_value={**CONFIG, "enabled": False}),
+            self.assertRaises(ScreenShareError) as disabled,
+        ):
+            await self.service.claim(presenter_token)
+        self.assertEqual(disabled.exception.code, "disabled")
+        self.assertEqual(disabled.exception.status_code, 503)
+
+        pending = await self.service.get_by_id(links.session_id)
+        assert pending is not None
+        self.assertEqual(pending["status"], "pending")
+
+        with (
+            patch("plugins.screen_share.service._config", return_value={**CONFIG, "agora_app_id": ""}),
+            self.assertRaises(ScreenShareError) as invalid_cfg,
+        ):
+            await self.service.claim(presenter_token)
+        self.assertEqual(invalid_cfg.exception.code, "invalid_agora_config")
+        self.assertEqual(invalid_cfg.exception.status_code, 503)
+
+        pending = await self.service.get_by_id(links.session_id)
+        assert pending is not None
+        self.assertEqual(pending["status"], "pending")
+
+        credentials, _auth = await self.service.claim(presenter_token)
+        self.assertEqual(credentials["session_id"], links.session_id)
+
+    async def test_claim_reuses_prevalidated_credentials_when_disabled_mid_claim(self) -> None:
+        links = await self._create()
+        presenter_token = links.presenter_url.split("#", 1)[1]
+        current_config = dict(CONFIG)
+        original_eval = self.redis.eval
+
+        async def eval_and_disable(*args, **kwargs):
+            result = await original_eval(*args, **kwargs)
+            current_config["enabled"] = False
+            return result
+
+        with (
+            patch("plugins.screen_share.service._config", side_effect=lambda: dict(current_config)),
+            patch.object(self.redis, "eval", side_effect=eval_and_disable),
+        ):
+            credentials, _auth = await self.service.claim(presenter_token)
+        self.assertEqual(credentials["session_id"], links.session_id)
+        self.assertEqual(credentials["app_id"], APP_ID)
+
     async def test_heartbeat_allows_short_interruption_then_stops_after_sixty_seconds(self) -> None:
         with patch("plugins.screen_share.service.time.time", return_value=1000):
             links = await self._create()
@@ -939,8 +989,28 @@ class ScreenShareAssetContractTest(unittest.TestCase):
             'screenVideo.on("track-ended"',
             "onAutoplayFailed",
             "超过 60 秒仍未恢复时会结束共享",
+            "HEARTBEAT_TIMEOUT_MS = 60_000",
+            "scheduleHeartbeatTimeout",
+            'stopPresenter("heartbeat_timeout"',
         ):
             self.assertIn(marker, source)
+        self.assertLess(
+            source.index("createScreenVideoTrack("),
+            source.index('"/screen-share/api/presenter/claim"'),
+        )
+        self.assertLess(
+            source.index("const published = closeLocalTracks()"),
+            source.index("await localClient.leave()"),
+        )
+        ready_call = source.index('"/screen-share/api/presenter/ready"')
+        publish_call = source.index("await client.publish(publishTracks)")
+        self.assertLess(publish_call, source.index("stopButton.hidden = false;", publish_call))
+        self.assertLess(source.index("stopButton.hidden = false;", publish_call), ready_call)
+        self.assertLess(source.index("scheduleHeartbeatTimeout();", publish_call), ready_call)
+        self.assertIn(
+            'const ready = await api<{ ok: true; viewer_url: string }>("/screen-share/api/presenter/ready");\n    if (stopping) return;',
+            source,
+        )
         self.assertIn('id="frame-rate"', page)
         self.assertIn('value="2k"', page)
         self.assertIn('value="60"', page)

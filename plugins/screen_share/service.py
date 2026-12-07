@@ -411,8 +411,15 @@ class ScreenShareService:
             logger.warning("忽略损坏的屏幕共享会话: key=%s", key, exc_info=True)
             return None
 
-    def _rtc_payload(self, session: dict[str, Any], *, uid: int, publish: bool) -> dict[str, Any]:
-        app_id, certificate = self._credentials()
+    def _rtc_payload(
+        self,
+        session: dict[str, Any],
+        *,
+        uid: int,
+        publish: bool,
+        credentials: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        app_id, certificate = credentials if credentials is not None else self._credentials()
         ttl = max(300, min(int(_config().get("rtc_token_ttl_seconds") or 3600), 86400))
         expires_at = redis_int(
             session.get("expires_at") or 0,
@@ -443,6 +450,7 @@ class ScreenShareService:
         }
 
     async def claim(self, presenter_token: str) -> tuple[dict[str, Any], str]:
+        credentials = self._credentials()
         redis = await self._redis()
         presenter_hash = _digest(str(presenter_token or ""))
         session_id = redis_optional_text(
@@ -480,7 +488,12 @@ class ScreenShareService:
         if result_text in {"INVALID", "CLAIMED"}:
             raise ScreenShareError("发起链接无效、已领取或已过期", code="invalid_link", status_code=404)
         session = dict(json.loads(result_text))
-        payload = self._rtc_payload(session, uid=int(session["publisher_uid"]), publish=True)
+        payload = self._rtc_payload(
+            session,
+            uid=int(session["publisher_uid"]),
+            publish=True,
+            credentials=credentials,
+        )
         payload.update({"session_id": session_id, "default_quality": str(_config().get("default_quality") or "1080p")})
         return payload, auth_token
 

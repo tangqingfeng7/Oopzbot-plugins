@@ -58,10 +58,15 @@ const panelBar = $("panel-bar");
 const outputProfile = $("output-profile");
 const viewerControls = $("viewer-controls");
 
+const HEARTBEAT_INTERVAL_MS = 5000;
+const HEARTBEAT_TIMEOUT_MS = 60_000;
+
 let client: IAgoraRTCClient | null = null;
 let screenVideo: ILocalVideoTrack | null = null;
 let screenAudio: ILocalAudioTrack | null = null;
 let heartbeatTimer = 0;
+let heartbeatTimeoutTimer = 0;
+let heartbeatDeadline = 0;
 let heartbeatFailures = 0;
 let stopping = false;
 let tokenRenewTimer = 0;
@@ -254,22 +259,57 @@ async function renewRtcToken() {
   }
 }
 
+function closeLocalTracks(): (ILocalVideoTrack | ILocalAudioTrack)[] {
+  const localVideo = screenVideo;
+  const localAudio = screenAudio;
+  screenVideo = null;
+  screenAudio = null;
+  const tracks = [localVideo, localAudio].filter(Boolean) as (ILocalVideoTrack | ILocalAudioTrack)[];
+  [localAudio, localVideo].forEach((track) => {
+    try {
+      track?.close();
+    } catch {
+      // 忽略轨道重复关闭异常
+    }
+  });
+  return tracks;
+}
+
+function scheduleHeartbeatTimeout() {
+  heartbeatDeadline = Date.now() + HEARTBEAT_TIMEOUT_MS;
+  window.clearTimeout(heartbeatTimeoutTimer);
+  heartbeatTimeoutTimer = window.setTimeout(() => {
+    void stopPresenter("heartbeat_timeout", false, false).then(() => {
+      setStatus("共享已结束", "与服务器连接超时（超过 60 秒未恢复），已自动结束共享。", "error");
+    });
+  }, HEARTBEAT_TIMEOUT_MS);
+}
+
 async function stopPresenter(reason = "presenter_stop", notifyServer = true, showEnded = true) {
   if (stopping) return;
   stopping = true;
   window.clearInterval(heartbeatTimer);
+  window.clearTimeout(heartbeatTimeoutTimer);
   window.clearTimeout(tokenRenewTimer);
+  heartbeatTimer = 0;
+  heartbeatTimeoutTimer = 0;
+  heartbeatDeadline = 0;
+
+  const localClient = client;
+  client = null;
+  startButton.hidden = true;
+  stopButton.hidden = true;
+  setSelectDisabled(qualitySelect, true);
+  setSelectDisabled(frameRateSelect, true);
+  // 先关闭本地采集轨道，确保断网或 RTC 挂起时立刻释放屏幕捕获，再退出 RTC。
+  const published = closeLocalTracks();
+
   try {
-    if (client) {
-      const published = [screenVideo, screenAudio].filter(Boolean) as (ILocalVideoTrack | ILocalAudioTrack)[];
-      if (published.length) await client.unpublish(published).catch(() => undefined);
-      await client.leave().catch(() => undefined);
+    if (localClient) {
+      if (published.length) await localClient.unpublish(published).catch(() => undefined);
+      await localClient.leave().catch(() => undefined);
     }
   } finally {
-    [screenAudio, screenVideo].forEach((track) => track?.close());
-    screenAudio = null;
-    screenVideo = null;
-    client = null;
     if (notifyServer) {
       await fetch("/screen-share/api/presenter/stop", {
         method: "POST",
@@ -296,21 +336,12 @@ async function startPresenter() {
   setSelectDisabled(qualitySelect, true);
   setSelectDisabled(frameRateSelect, true);
   setStatus("正在准备", "请在系统窗口中选择要共享的内容。", "idle");
+  let claimed = false;
+  let captureEndedEarly = false;
+  const onEarlyTrackEnded = () => {
+    captureEndedEarly = true;
+  };
   try {
-    const credentials = await api<Credentials & { ok: true }>("/screen-share/api/presenter/claim", { token: rawLinkToken });
-    history.replaceState({}, "", "/screen-share/p");
-    if (!qualityUserSelected) {
-      qualitySelect.value = ["2k", "720p"].includes(credentials.default_quality || "")
-        ? credentials.default_quality!
-        : "1080p";
-      customSelects.get(qualitySelect)?.sync();
-      updateOutputProfile();
-    }
-    client = AgoraRTC.createClient({ mode: "live", codec: "vp8" });
-    await client.setClientRole("host");
-    client.on("token-privilege-will-expire", () => void renewRtcToken());
-    client.on("token-privilege-did-expire", () => void renewRtcToken());
-
     const highFrameRate = Number(frameRateSelect.value) > 30;
     const created = await AgoraRTC.createScreenVideoTrack(
       { encoderConfig: screenEncoder(), optimizationMode: highFrameRate || qualitySelect.value === "720p" ? "motion" : "detail" },
@@ -321,38 +352,86 @@ async function startPresenter() {
     } else {
       screenVideo = created;
     }
+    screenVideo.on("track-ended", onEarlyTrackEnded);
+
+    setStatus("正在连接", "正在校验共享链接并加入房间…", "idle");
+    const credentials = await api<Credentials & { ok: true }>("/screen-share/api/presenter/claim", { token: rawLinkToken });
+    claimed = true;
+    history.replaceState({}, "", "/screen-share/p");
+    if (captureEndedEarly || screenVideo.getMediaStreamTrack().readyState === "ended") {
+      await stopPresenter("capture_ended", true, true);
+      return;
+    }
+
+    if (!qualityUserSelected) {
+      qualitySelect.value = ["2k", "720p"].includes(credentials.default_quality || "")
+        ? credentials.default_quality!
+        : "1080p";
+      customSelects.get(qualitySelect)?.sync();
+      updateOutputProfile();
+    }
+
     const captureSettings = screenVideo.getMediaStreamTrack().getSettings();
     const sourceWidth = Number(captureSettings.width || 0);
     const sourceHeight = Number(captureSettings.height || 0);
     if (sourceWidth && sourceHeight) {
       await screenVideo.setEncoderConfiguration(screenEncoder(sourceWidth, sourceHeight));
+    } else if (!qualityUserSelected) {
+      await screenVideo.setEncoderConfiguration(screenEncoder());
+    }
+    screenVideo.off("track-ended", onEarlyTrackEnded);
+    if (captureEndedEarly || screenVideo.getMediaStreamTrack().readyState === "ended") {
+      await stopPresenter("capture_ended", true, true);
+      return;
     }
     screenVideo.on("track-ended", () => void stopPresenter("capture_ended"));
 
+    client = AgoraRTC.createClient({ mode: "live", codec: "vp8" });
+    await client.setClientRole("host");
+    if (stopping || !client) return;
+    client.on("token-privilege-will-expire", () => void renewRtcToken());
+    client.on("token-privilege-did-expire", () => void renewRtcToken());
+
     await client.join(credentials.app_id, credentials.channel, credentials.token, credentials.uid);
+    if (stopping || !client || !screenVideo) return;
     const publishTracks = [screenVideo, screenAudio].filter(Boolean) as (ILocalVideoTrack | ILocalAudioTrack)[];
     await client.publish(publishTracks);
+    if (stopping || !screenVideo) return;
     screenVideo.play(stage, { fit: "contain" });
+    startButton.hidden = true;
+    stopButton.hidden = false;
+    scheduleHeartbeatTimeout();
     const ready = await api<{ ok: true; viewer_url: string }>("/screen-share/api/presenter/ready");
+    if (stopping) return;
+    heartbeatFailures = 0;
+    scheduleHeartbeatTimeout();
     heartbeatTimer = window.setInterval(() => {
+      if (stopping) return;
       void api("/screen-share/api/presenter/heartbeat")
         .then(() => {
+          if (stopping) return;
+          scheduleHeartbeatTimeout();
           if (heartbeatFailures > 0) {
             setStatus("连接已恢复", "屏幕共享仍在继续。", "ok");
           }
           heartbeatFailures = 0;
         })
         .catch((error) => {
+          if (stopping) return;
           if (error instanceof ApiError && [401, 404, 410].includes(error.status)) {
             void stopPresenter("server_ended", false);
+            return;
+          }
+          if (heartbeatDeadline && Date.now() >= heartbeatDeadline) {
+            void stopPresenter("heartbeat_timeout", false, false).then(() => {
+              setStatus("共享已结束", "与服务器连接超时（超过 60 秒未恢复），已自动结束共享。", "error");
+            });
             return;
           }
           heartbeatFailures += 1;
           setStatus("正在重新连接", "网络恢复后会自动继续；超过 60 秒仍未恢复时会结束共享。", "warn");
         });
-    }, 5000);
-    startButton.hidden = true;
-    stopButton.hidden = false;
+    }, HEARTBEAT_INTERVAL_MS);
     const audioDescription = screenAudio
       ? "当前仅共享系统声音"
       : "浏览器未提供系统声音，当前仅共享画面";
@@ -367,13 +446,30 @@ async function startPresenter() {
     );
     if (ready.viewer_url) detailEl.title = ready.viewer_url;
   } catch (error) {
+    if (stopping) return;
     const message = error instanceof Error ? error.message : String(error);
-    setStatus("无法开始共享", message, "error");
-    if (client || screenVideo) await stopPresenter("start_failed", true, false);
-    startButton.hidden = true;
-    setSelectDisabled(qualitySelect, true);
-    setSelectDisabled(frameRateSelect, true);
-    setStatus("无法开始共享", `${message}。此单次链接已失效，请回到频道重新发起。`, "error");
+    if (claimed) {
+      setStatus("无法开始共享", message, "error");
+      await stopPresenter("start_failed", true, false);
+      startButton.hidden = true;
+      setSelectDisabled(qualitySelect, true);
+      setSelectDisabled(frameRateSelect, true);
+      setStatus("无法开始共享", `${message}。此单次链接已失效，请回到频道重新发起。`, "error");
+      return;
+    }
+    closeLocalTracks();
+    const linkInvalid = error instanceof ApiError && [401, 404, 410].includes(error.status);
+    if (linkInvalid) {
+      startButton.hidden = true;
+      setSelectDisabled(qualitySelect, true);
+      setSelectDisabled(frameRateSelect, true);
+      setStatus("无法开始共享", `${message}。请回到频道重新发起。`, "error");
+    } else {
+      startButton.disabled = false;
+      setSelectDisabled(qualitySelect, false);
+      setSelectDisabled(frameRateSelect, false);
+      setStatus("未开始共享", `${message}。可以重新点击开始共享。`, "warn");
+    }
   }
 }
 
