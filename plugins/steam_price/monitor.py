@@ -6,6 +6,7 @@ import asyncio
 from typing import Any
 
 from infrastructure.config.area_config import get_area_registry
+from infrastructure.config.constants import build_mention
 from infrastructure.config.logger import get_logger
 from infrastructure.runtime.plugin_runtime.sdk import IntervalWorker
 
@@ -88,9 +89,13 @@ class SteamPriceMonitor(IntervalWorker):
             itad_id = watch.get("itad_id") or ""
             if not itad_id or not get_area_registry().is_plugin_enabled(watch["area"], "steam_price"):
                 continue
-            overview = overviews.get(itad_id, {})
+            if itad_id not in overviews:
+                continue
+            overview = overviews[itad_id]
+            watch_id = int(watch["id"])
             current_price = overview.get("current_price")
             if current_price is None:
+                await self._store.clear_notified("personal", watch_id, itad_id)
                 continue
 
             history = history_lows.get(itad_id, {})
@@ -98,15 +103,19 @@ class SteamPriceMonitor(IntervalWorker):
             lowest = overview.get("lowest_price")
 
             trigger_price = history_low if history_low is not None else lowest
-            await self._store.update_watch_price(int(watch["id"]), current_price, trigger_price)
-            if trigger_price is None or current_price > trigger_price:
+            await self._store.update_watch_price(watch_id, current_price, trigger_price)
+            if trigger_price is None:
                 continue
-            watch_id = int(watch["id"])
+            if current_price > trigger_price:
+                await self._store.clear_notified("personal", watch_id, itad_id)
+                continue
             if await self._store.has_notified(itad_id, current_price, "personal", watch_id):
                 continue
             if not watch.get("channel") or not watch.get("area"):
                 continue
             if not get_area_registry().is_plugin_enabled(watch["area"], "steam_price"):
+                continue
+            if not await self._store.personal_watch_exists(watch_id):
                 continue
             try:
                 await self._send_personal_alert(watch, overview, history)
@@ -118,18 +127,19 @@ class SteamPriceMonitor(IntervalWorker):
     async def _send_personal_alert(self, watch: dict, overview: dict, history: dict) -> None:
         channel = watch.get("channel") or ""
         area = watch.get("area") or ""
-        user_id = watch.get("user_id") or ""
+        user_id = str(watch.get("user_id") or "").strip()
 
         name = watch.get("game_name") or "Unknown"
         current = overview.get("current_price")
         cut = overview.get("current_cut", 0)
-        currency = overview.get("currency", "USD")
+        current_currency = overview.get("current_currency") or overview.get("currency") or "USD"
+        history_currency = history.get("currency") or current_currency
         shop = overview.get("current_shop", "")
         appid = watch.get("app_id")
         itad_id = watch.get("itad_id") or ""
 
         lines = [f"** Steam 史低提醒 | {name} **"]
-        price_text = f"{currency} {current:.2f}" if current is not None else "N/A"
+        price_text = f"{current_currency} {current:.2f}" if current is not None else "N/A"
         if cut:
             price_text += f" (-{cut}%)"
         if shop:
@@ -140,7 +150,7 @@ class SteamPriceMonitor(IntervalWorker):
         if h_low is not None:
             h_shop = history.get("shop", "")
             h_cut = history.get("cut", 0)
-            h_text = f"{currency} {h_low:.2f}"
+            h_text = f"{history_currency} {h_low:.2f}"
             if h_cut:
                 h_text += f" (-{h_cut}%)"
             if h_shop:
@@ -155,10 +165,22 @@ class SteamPriceMonitor(IntervalWorker):
         if link_parts:
             lines.append("  ".join(link_parts))
 
+        send_kwargs: dict[str, Any] = {}
         if user_id:
-            lines.append(f"@{user_id}")
+            lines.append(build_mention(user_id))
+            send_kwargs["mentionList"] = [{
+                "person": user_id,
+                "isBot": False,
+                "botType": "",
+                "offset": -1,
+            }]
 
-        await self._handler.sender.send_message("\n".join(lines), channel=channel, area=area)
+        await self._handler.sender.send_message(
+            "\n".join(lines),
+            channel=channel,
+            area=area,
+            **send_kwargs,
+        )
 
     # ------------------------------------------------------------------
     # 频道特惠推送
@@ -174,19 +196,19 @@ class SteamPriceMonitor(IntervalWorker):
         if not subs or not overviews:
             return
         deals: list[dict] = []
+        exited_itad_ids: list[str] = []
         for itad_id, detail in overviews.items():
             cut = detail.get("current_cut", 0)
             current_price = detail.get("current_price")
-            if cut >= self._min_discount and current_price is not None:
+            if current_price is not None and cut >= self._min_discount:
                 deals.append({
                     **detail,
                     "_itad_id": itad_id,
                     "_game_name": game_names.get(itad_id, ""),
                     "_appid": appid_map.get(itad_id),
                 })
-
-        if not deals:
-            return
+            else:
+                exited_itad_ids.append(itad_id)
 
         deals.sort(key=lambda d: d.get("current_cut", 0), reverse=True)
 
@@ -195,21 +217,20 @@ class SteamPriceMonitor(IntervalWorker):
                 return
             channel = sub.get("channel") or ""
             area = sub.get("area") or ""
-            sub_min = sub.get("min_discount")
-            if sub_min is None:
-                sub_min = self._min_discount
-            if not channel or not area or not get_area_registry().is_plugin_enabled(area, "steam_price"):
-                continue
             sub_id = int(sub["id"])
+            for exited_id in exited_itad_ids:
+                await self._store.clear_notified("channel", sub_id, exited_id)
+            if not deals or not channel or not area or not get_area_registry().is_plugin_enabled(area, "steam_price"):
+                continue
             pending = []
             for deal in deals:
-                if deal["current_cut"] < sub_min:
-                    break
                 if not await self._store.has_notified(deal["_itad_id"], deal["current_price"], "channel", sub_id):
                     pending.append(deal)
                     if len(pending) == 10:
                         break
             if not pending or not get_area_registry().is_plugin_enabled(area, "steam_price"):
+                continue
+            if not await self._store.channel_subscription_exists(sub_id):
                 continue
             try:
                 await self._send_channel_deals(pending, channel, area)
@@ -227,7 +248,7 @@ class SteamPriceMonitor(IntervalWorker):
             regular = d.get("regular_price")
             cut = d.get("current_cut", 0)
             shop = d.get("current_shop", "")
-            currency = d.get("currency", "USD")
+            currency = d.get("current_currency") or d.get("currency") or "USD"
             appid = d.get("_appid")
             itad_id = d.get("_itad_id", "")
 

@@ -63,7 +63,10 @@ def _format_game_detail(detail: dict) -> str:
     title = detail.get("title") or "Unknown"
     appid = detail.get("appid")
     itad_id = detail.get("itad_id") or ""
-    currency = detail.get("currency") or "USD"
+    fallback_currency = detail.get("currency") or "USD"
+    current_currency = detail.get("current_currency") or fallback_currency
+    history_currency = detail.get("history_low_currency") or fallback_currency
+    lowest_currency = detail.get("lowest_currency") or fallback_currency
 
     lines = [f"**{title}**"]
 
@@ -73,11 +76,11 @@ def _format_game_detail(detail: dict) -> str:
     shop = detail.get("current_shop", "")
 
     if current is not None:
-        price_line = f"当前最低: {_fmt_price(current, currency)}"
+        price_line = f"当前最低: {_fmt_price(current, current_currency)}"
         if cut:
             price_line += f" (-{cut}%)"
         if regular and cut:
-            price_line += f"  原价 {_fmt_price(regular, currency)}"
+            price_line += f"  原价 {_fmt_price(regular, current_currency)}"
         if shop:
             price_line += f"  @ {shop}"
         lines.append(price_line)
@@ -106,7 +109,7 @@ def _format_game_detail(detail: dict) -> str:
     )
 
     if h_price is not None:
-        hl_line = f"史低: {_fmt_price(h_price, currency)}"
+        hl_line = f"史低: {_fmt_price(h_price, history_currency)}"
         if h_cut:
             hl_line += f" (-{h_cut}%)"
         if h_shop:
@@ -116,7 +119,7 @@ def _format_game_detail(detail: dict) -> str:
         lines.append(hl_line)
 
         if not history_same_as_lowest and lowest is not None:
-            low_line = f"近期低价: {_fmt_price(lowest, currency)}"
+            low_line = f"近期低价: {_fmt_price(lowest, lowest_currency)}"
             if lowest_cut:
                 low_line += f" (-{lowest_cut}%)"
             if lowest_shop:
@@ -125,7 +128,7 @@ def _format_game_detail(detail: dict) -> str:
                 low_line += f"  [{lowest_date[:10]}]"
             lines.append(low_line)
     elif lowest is not None:
-        low_line = f"史低: {_fmt_price(lowest, currency)}"
+        low_line = f"史低: {_fmt_price(lowest, lowest_currency)}"
         if lowest_cut:
             low_line += f" (-{lowest_cut}%)"
         if lowest_shop:
@@ -277,7 +280,7 @@ class SteamPricePlugin(PluginCommandMixin, BotModule):
             await self._send(handler, _HELP_TEXT, channel, area)
             return
 
-        if lower in {"watchlist", "关注列表", "我的关注", "列表"}:
+        if lower in {"list", "watchlist", "关注列表", "我的关注", "列表"}:
             await self._show_watchlist(user, handler, channel, area)
             return
 
@@ -387,7 +390,9 @@ class SteamPricePlugin(PluginCommandMixin, BotModule):
 
         current_price = detail.get("current_price")
         history_low = detail.get("history_low_price")
-        currency = detail.get("currency") or "USD"
+        fallback_currency = detail.get("currency") or "USD"
+        current_currency = detail.get("current_currency") or fallback_currency
+        history_currency = detail.get("history_low_currency") or fallback_currency
         title = detail.get("title") or game_name
 
         watch_id = await self._store.add_personal_watch(
@@ -406,8 +411,8 @@ class SteamPricePlugin(PluginCommandMixin, BotModule):
 
         lines = [
             f"已关注 **{title}** (ID: {watch_id})",
-            f"当前最低: {_fmt_price(current_price, currency)}",
-            f"史低: {_fmt_price(history_low, currency)}",
+            f"当前最低: {_fmt_price(current_price, current_currency)}",
+            f"史低: {_fmt_price(history_low, history_currency)}",
             "价格达到史低时将自动提醒你。",
         ]
         await self._send(handler, "\n".join(lines), channel, area)

@@ -133,6 +133,14 @@ class SteamPriceStore:
             )
             return await cursor.fetchone() is not None
 
+    async def personal_watch_exists(self, watch_id: int) -> bool:
+        async with self._connect() as connection:
+            cursor = await connection.execute(
+                "SELECT 1 FROM steam_watch_personal WHERE id=?",
+                (watch_id,),
+            )
+            return await cursor.fetchone() is not None
+
     async def update_watch_price(
         self,
         watch_id: int,
@@ -176,6 +184,14 @@ class SteamPriceStore:
             )
             return await cursor.fetchone() is not None
 
+    async def channel_subscription_exists(self, subscription_id: int) -> bool:
+        async with self._connect() as connection:
+            cursor = await connection.execute(
+                "SELECT 1 FROM steam_watch_channel WHERE id=?",
+                (subscription_id,),
+            )
+            return await cursor.fetchone() is not None
+
     async def get_channel_subscriptions(self) -> list[dict]:
         async with self._connect() as connection:
             cursor = await connection.execute("SELECT * FROM steam_watch_channel ORDER BY id")
@@ -215,6 +231,15 @@ class SteamPriceStore:
                 "INSERT INTO steam_price_log (itad_id, price, discount, kind, subscription_id, recorded_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 [(game, price, cut, kind, subscription_id, now) for game, price, cut in prices],
+            )
+            await connection.commit()
+
+    async def clear_notified(self, kind: str, subscription_id: int, itad_id: str) -> None:
+        """退出触发区间后清除该订阅的去重记录，允许下次同价促销重新通知。"""
+        async with self._connect() as connection:
+            await connection.execute(
+                "DELETE FROM steam_price_log WHERE kind=? AND subscription_id=? AND itad_id=?",
+                (kind, subscription_id, itad_id),
             )
             await connection.commit()
 

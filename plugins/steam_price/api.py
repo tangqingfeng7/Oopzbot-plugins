@@ -388,8 +388,10 @@ class SteamPriceApiClient(JsonHttpClient):
                 if not gid or not low:
                     continue
                 price_info = low.get("price") or {}
+                amount = price_info.get("amount")
                 result[gid] = {
-                    "price": float(price_info.get("amount") or 0),
+                    "price": float(amount) if amount is not None else None,
+                    "currency": str(price_info.get("currency") or ""),
                     "cut": int(low.get("cut") or 0),
                     "shop": str((low.get("shop") or {}).get("name") or ""),
                     "timestamp": str(low.get("timestamp") or ""),
@@ -426,20 +428,26 @@ class SteamPriceApiClient(JsonHttpClient):
         if appids and itad_id in appids[0]:
             game_info["appid"] = appids[0][itad_id]
 
+        current_currency = price_data.get("current_currency") or price_data.get("currency", "")
+        lowest_currency = price_data.get("lowest_currency") or price_data.get("currency", "")
+        history_low_currency = history_data.get("currency", "")
         game_info.update({
             "current_price": price_data.get("current_price"),
             "current_cut": price_data.get("current_cut", 0),
             "current_shop": price_data.get("current_shop", ""),
+            "current_currency": current_currency,
             "regular_price": price_data.get("regular_price"),
             "lowest_price": price_data.get("lowest_price"),
             "lowest_cut": price_data.get("lowest_cut", 0),
             "lowest_shop": price_data.get("lowest_shop", ""),
+            "lowest_currency": lowest_currency,
             "lowest_date": price_data.get("lowest_date", ""),
             "history_low_price": history_data.get("price"),
             "history_low_cut": history_data.get("cut", 0),
             "history_low_shop": history_data.get("shop", ""),
+            "history_low_currency": history_low_currency,
             "history_low_date": history_data.get("timestamp", ""),
-            "currency": price_data.get("currency", ""),
+            "currency": current_currency or history_low_currency or lowest_currency,
         })
         return game_info
 
@@ -550,16 +558,18 @@ class SteamPriceApiClient(JsonHttpClient):
             )
 
         c_price, c_cut, c_shop, c_currency, c_regular, _ = _extract(current)
-        l_price, l_cut, l_shop, _, _, l_timestamp = _extract(lowest)
+        l_price, l_cut, l_shop, l_currency, _, l_timestamp = _extract(lowest)
 
         return {
             "current_price": c_price,
             "current_cut": c_cut,
             "current_shop": c_shop,
+            "current_currency": c_currency,
             "regular_price": c_regular,
             "lowest_price": l_price,
             "lowest_cut": l_cut,
             "lowest_shop": l_shop,
+            "lowest_currency": l_currency,
             "lowest_date": l_timestamp,
-            "currency": c_currency,
+            "currency": c_currency or l_currency,
         }
